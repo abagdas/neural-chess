@@ -1,0 +1,23 @@
+# Install PyTorch separately for your platform (CUDA or CPU):
+#   https://pytorch.org/get-started/locally/
+
+# Chess rules, FEN/UCI parsing, and legal move generation
+chess>=1.11.0
+
+# Numerical arrays and compact binary dataset storage
+numpy>=2.0.0
+
+# Downloading and reading Lichess Stockfish evaluation Parquet shards
+pyarrow>=18.0.0
+huggingface-hub>=0.27.0
+tqdm>=4.66.0
+
+# Experiment tracking
+mlflow>=2.18.0
+
+# Unit testing
+pytest>=8.0.0
+
+# Local interactive Web UI
+fastapi>=0.115.0
+uvicorn>=0.32.0

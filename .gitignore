@@ -1,0 +1,46 @@
+# Python & virtual environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local private build notes / manuals
+MANUAL.md
+manual/
+
+# Datasets, model weights & tournament outputs
+data/
+checkpoints/
+*.pt
+*.pth
+*.onnx
+*.parquet
+*.npy
+*.npz
+*.pgn
+
+# MLflow & local databases
+mlruns/
+mlartifacts/
+mlflow.db
+mlflow.db-shm
+mlflow.db-wal
+*.db
+*.sqlite
+*.sqlite3
+
+# Secrets & local environment files
+.env
+.env.*
+*.pem
+*.key
+
+# IDE & OS artifacts
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
