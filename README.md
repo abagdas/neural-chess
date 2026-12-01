@@ -1,7 +1,9 @@
 # NeuralChess
 
-[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
-[![PyTorch](https://img.shields.io/badge/PyTorch-2.x-ee4c2c.svg)](https://pytorch.org/)
+<p align="center">
+  <img src="assets/banner.jpg" alt="NeuralChess — SE-ResNet + MCTS Chess Engine" width="100%" />
+</p>
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 An **AlphaZero / Leela Chess Zero**–inspired neural chess engine built in PyTorch. NeuralChess pairs a dual-head **Squeeze-and-Excitation Residual Network (SE-ResNet)** with a **Virtual-Loss Batched PUCT Monte Carlo Tree Search (MCTS)** engine, supervised on millions of Stockfish-evaluated Lichess positions. It ships with both a **UCI protocol engine** (compatible with En Croissant, CuteChess, and Arena) and an **interactive local Web UI** featuring a live evaluation bar and top-5 candidate move analysis.
@@ -172,6 +174,8 @@ Supported UCI options: `Simulations` (default `400`), `BatchSize` (default `16`)
 
 ```text
 neural-chess/
+├── assets/
+│   └── banner.jpg           # README hero banner image
 ├── main.py                  # Training CLI entrypoint & MLflow integration
 ├── requirements.txt         # Python dependencies (PyTorch installed separately)
 ├── run_uci.bat              # Windows UCI launcher for chess GUIs & CuteChess
