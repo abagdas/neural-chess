@@ -108,27 +108,43 @@ def boards_to_compact_batch(
     return pieces_batch, meta_batch
 
 
-def unpack_batch_to_tensor(pieces: torch.Tensor, meta: torch.Tensor) -> torch.Tensor:
-    """Vectorized unpacking of compact (B, 64) + (B, 2) tensors into (B, 18, 8, 8) float32 planes."""
+_FLAG_SHIFTS_CACHE: dict[torch.device, torch.Tensor] = {}
+
+
+def unpack_batch_to_tensor(
+    pieces: torch.Tensor,
+    meta: torch.Tensor,
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Sync-free, torch.compile-friendly unpacking of compact (B, 64) + (B, 2) tensors into (B, 18, 8, 8)."""
     device = pieces.device
     bsz = pieces.shape[0]
 
-    x = torch.zeros((bsz, NUM_INPUT_CHANNELS, 64), dtype=torch.float32, device=device)
+    # Channels 0..11: friendly (1..6) and opponent (7..12) piece planes
+    piece_planes = (
+        F.one_hot(pieces.long(), num_classes=13)[..., 1:]
+        .to(dtype)
+        .transpose(1, 2)
+    )  # (B, 12, 64)
 
-    piece_planes = F.one_hot(pieces.long(), num_classes=13)[..., 1:].to(torch.float32)
-    x[:, :12, :] = piece_planes.transpose(1, 2)
+    # Flags bits 0..3 -> castling rights (channels 12..15); bit 4 -> in-check (channel 17)
+    shifts = _FLAG_SHIFTS_CACHE.get(device)
+    if shifts is None:
+        shifts = torch.arange(5, device=device, dtype=torch.int32).unsqueeze(0)
+        _FLAG_SHIFTS_CACHE[device] = shifts
+    flags = meta[:, 0].to(torch.int32).unsqueeze(1)  # (B, 1)
+    flag_bits = ((flags >> shifts) & 1).to(dtype).unsqueeze(2).expand(bsz, 5, 64)
+    castling_planes = flag_bits[:, :4, :]  # (B, 4, 64)
+    check_plane = flag_bits[:, 4:5, :]     # (B, 1, 64)
 
-    flags = meta[:, 0].to(torch.int32)
-    for bit_idx in range(4):
-        x[:, 12 + bit_idx, :] = ((flags >> bit_idx) & 1).to(torch.float32).unsqueeze(1)
-    x[:, 17, :] = ((flags >> 4) & 1).to(torch.float32).unsqueeze(1)
+    # Channel 16: en passant target square (0..63); NO_EP_SQUARE (64) maps to all zeros with zero sync
+    ep_plane = (
+        F.one_hot(meta[:, 1].long(), num_classes=NO_EP_SQUARE + 1)[:, :64]
+        .to(dtype)
+        .unsqueeze(1)
+    )  # (B, 1, 64)
 
-    ep_sq = meta[:, 1].long()
-    has_ep = ep_sq < NO_EP_SQUARE
-    if has_ep.any():
-        batch_idx = torch.nonzero(has_ep, as_tuple=False).squeeze(1)
-        x[batch_idx, 16, ep_sq[batch_idx]] = 1.0
-
+    x = torch.cat((piece_planes, castling_planes, ep_plane, check_plane), dim=1)
     return x.view(bsz, NUM_INPUT_CHANNELS, 8, 8)
 
 

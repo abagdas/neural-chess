@@ -94,6 +94,9 @@ python -m src.prepare_data --num-positions 20000 --output-dir data/smoke
 
 # Full training dataset (3,000,000 unique positions, min Stockfish depth 18)
 python -m src.prepare_data --shard-index 0 --num-positions 3000000 --min-depth 18 --output-dir data/processed
+
+# Multi-shard scaling (e.g., 5,000,000 unique positions deduplicated across 2 shards)
+python -m src.prepare_data --shard-index 0 --num-shards 2 --num-positions 5000000 --min-depth 18 --output-dir data/processed
 ```
 
 > You can also pass `--parquet-path /path/to/local.parquet` to process an already-downloaded Parquet shard offline.
@@ -124,13 +127,24 @@ python main.py \
   --compile
 ```
 
-**Useful training flags:**
-- `--resume checkpoints/last_model.pt` — resume an interrupted run while preserving optimizer, LR scheduler, and best validation loss.
+**Useful training & optimization flags:**
+- `--preload-gpu` *(default on CUDA)* — keeps compact datasets (~210–420 MB for 3M–6M positions) directly in GPU VRAM when free memory permits, eliminating PCIe transfer overhead.
+- `--channels-last` *(default on CUDA)* — uses NHWC memory format + fused AdamW + zero-sync GPU metric accumulation for Tensor Core acceleration.
+- `--compile --compile-mode default` — enables `torch.compile` kernel fusion on CUDA GPUs with Triton (Linux / Colab L4, A100, H100).
+- `--resume checkpoints/last_model.pt` — resumes an interrupted run while preserving optimizer, LR scheduler, best validation loss, history, and the **same MLflow run ID**.
 - `--no-mlflow` — disable MLflow logging if you prefer console-only metrics.
 - View tracked experiments locally:
   ```bash
   mlflow ui --backend-store-uri sqlite:///mlflow.db
   ```
+
+### Google Colab GPU Training (from VS Code or Browser)
+
+For serious multi-million-position training on Colab GPUs (**T4 / L4 / A100 / H100**), open [`train_colab.ipynb`](train_colab.ipynb) directly in VS Code with the official **Google Colab** extension (or in Colab web):
+
+1. Click **Select Kernel → Colab** and attach a GPU runtime (**L4** or **A100** recommended).
+2. *(Recommended)* Run `Ctrl+Shift+P → Colab: Mount Google Drive to Server...` for persistent dataset caching, atomic per-epoch checkpoints, and continuous MLflow tracking across disconnects.
+3. Run all cells — the notebook auto-selects an optimal preset for your GPU, plots live training curves, verifies tactical MCTS sanity after training, and exports `best_model.pt`.
 
 Training produces two files inside `--output-dir`:
 - `best_model.pt` — lightweight weights-only checkpoint (~14 MB for `10×128`) used for inference.
@@ -177,6 +191,7 @@ neural-chess/
 ├── assets/
 │   └── banner.jpg           # README hero banner image
 ├── main.py                  # Training CLI entrypoint & MLflow integration
+├── train_colab.ipynb        # End-to-end GPU training notebook (VS Code Colab / Web Colab)
 ├── requirements.txt         # Python dependencies (PyTorch installed separately)
 ├── run_uci.bat              # Windows UCI launcher for chess GUIs & CuteChess
 ├── src/

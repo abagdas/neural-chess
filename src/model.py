@@ -242,8 +242,13 @@ def save_checkpoint(
     Note: Omit optimizer/extra for inference checkpoints (e.g., best_model.pt) to keep file size small.
     """
     raw_model = _unwrap_model(model)
+    # Save standard contiguous NCHW tensors for universal inference compatibility
+    clean_state = {
+        k: (v.detach().contiguous() if isinstance(v, torch.Tensor) else v)
+        for k, v in raw_model.state_dict().items()
+    }
     payload: dict[str, Any] = {
-        "model_state_dict": raw_model.state_dict(),
+        "model_state_dict": clean_state,
         "config": dict(raw_model.config),
         "epoch": int(epoch),
         "metrics": {k: float(v) for k, v in (metrics or {}).items()},

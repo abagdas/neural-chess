@@ -3,13 +3,22 @@ from pathlib import Path
 import warnings
 
 import chess
+import mlflow
 import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
 import torch
 
+from main import _start_or_resume_mlflow_run
 from src.dataset import create_dataloaders
 from src.encoding import board_to_compact, move_to_index
-from src.model import ChessResNet, save_checkpoint
-from src.prepare_data import pick_best_pv, process_fen_group
+from src.model import ChessResNet, load_checkpoint, save_checkpoint
+from src.prepare_data import (
+    pick_best_pv,
+    prepare_dataset_from_parquets,
+    process_fen_group,
+)
 from src.train import train
 
 
@@ -54,6 +63,54 @@ def test_prepare_data_pick_best_pv_and_deduplication():
     assert second is None
 
 
+def test_prepare_dataset_multi_shard_deduplicates_across_shards(tmp_path: Path):
+    # Create two synthetic Parquet shards with one overlapping FEN across shards
+    b1 = chess.Board()
+    b2 = chess.Board()
+    b2.push_uci("e2e4")
+    b3 = chess.Board()
+    b3.push_uci("d2d4")
+
+    shard0 = tmp_path / "shard0.parquet"
+    shard1 = tmp_path / "shard1.parquet"
+
+    t0 = pa.table(
+        {
+            "fen": [b1.fen(), b2.fen()],
+            "line": ["e2e4 e7e5", "e7e5 g1f3"],
+            "depth": [20, 20],
+            "cp": [30, 20],
+            "mate": [None, None],
+        }
+    )
+    t1 = pa.table(
+        {
+            "fen": [b2.fen(), b3.fen()],  # b2 overlaps with shard0
+            "line": ["e7e5 g1f3", "d7d5 c2c4"],
+            "depth": [20, 22],
+            "cp": [20, 25],
+            "mate": [None, None],
+        }
+    )
+    pq.write_table(t0, shard0)
+    pq.write_table(t1, shard1)
+
+    out_dir = tmp_path / "prepared"
+    meta = prepare_dataset_from_parquets(
+        parquet_paths=[shard0, shard1],
+        source_label="synthetic_multi_shard",
+        output_dir=out_dir,
+        num_positions=10,
+        min_depth=18,
+        val_ratio=0.34,
+        seed=7,
+        min_valid_positions=2,
+    )
+    assert meta["num_shards"] == 2
+    assert meta["total_positions"] == 3  # Duplicate b2 across shards removed
+    assert meta["train_positions"] + meta["val_positions"] == 3
+
+
 def test_dataloader_handles_dataset_smaller_than_batch_size(tmp_path: Path):
     data_dir = tmp_path / "tiny_data"
     _write_tiny_dataset(data_dir, n_train=12, n_val=4)
@@ -63,6 +120,8 @@ def test_dataloader_handles_dataset_smaller_than_batch_size(tmp_path: Path):
     batches = list(loaders["train"])
     assert len(batches) == 1
     assert batches[0][0].shape == (12, 64)
+    assert batches[0][2].dtype == torch.long
+    assert batches[0][3].dtype == torch.float32
 
 
 def test_train_and_resume_preserves_best_checkpoint_without_cpu_scaler_warning(
@@ -92,7 +151,11 @@ def test_train_and_resume_preserves_best_checkpoint_without_cpu_scaler_warning(
         warnings.simplefilter("always")
         res1 = train(model, loaders, args, device=torch.device("cpu"))
 
-    scaler_warnings = [w for w in caught if "GradScaler" in str(w.message) or "CUDA is not available" in str(w.message)]
+    scaler_warnings = [
+        w
+        for w in caught
+        if "GradScaler" in str(w.message) or "CUDA is not available" in str(w.message)
+    ]
     assert not scaler_warnings
     assert (out_dir / "best_model.pt").exists()
     assert (out_dir / "last_model.pt").exists()
@@ -109,10 +172,116 @@ def test_train_and_resume_preserves_best_checkpoint_without_cpu_scaler_warning(
         epoch=1,
         metrics={"val_total_loss": 0.0001},
     )
-    args_resume = Namespace(**{**vars(args), "epochs": 2, "resume": str(out_dir / "last_model.pt")})
-    res2 = train(ChessResNet(num_blocks=1, channels=16), loaders, args_resume, device=torch.device("cpu"))
+    args_resume = Namespace(
+        **{**vars(args), "epochs": 2, "resume": str(out_dir / "last_model.pt")}
+    )
+    res2 = train(
+        ChessResNet(num_blocks=1, channels=16),
+        loaders,
+        args_resume,
+        device=torch.device("cpu"),
+    )
     assert res2["best_val_loss"] == 0.0001
 
-    preserved_best = torch.load(out_dir / "best_model.pt", map_location="cpu", weights_only=True)
+    preserved_best = torch.load(
+        out_dir / "best_model.pt", map_location="cpu", weights_only=True
+    )
     assert preserved_best["epoch"] == 1
     assert preserved_best["metrics"]["val_total_loss"] == 0.0001
+
+
+def test_mlflow_tracking_and_resume_reopens_same_run(tmp_path: Path):
+    data_dir = tmp_path / "tiny_data"
+    out_dir = tmp_path / "ckpts"
+    db_path = tmp_path / "mlflow_test.db"
+    mlflow_uri = f"sqlite:///{db_path.as_posix()}"
+    _write_tiny_dataset(data_dir, n_train=16, n_val=4)
+
+    loaders = create_dataloaders(data_dir, batch_size=8, pin_memory=False, seed=0)
+    device = torch.device("cpu")
+
+    # Run 1: epoch 1 -> logs step 1 and saves mlflow_run_id into last_model.pt
+    args1 = Namespace(
+        data_dir=str(data_dir),
+        output_dir=str(out_dir),
+        epochs=1,
+        batch_size=8,
+        lr=1e-3,
+        weight_decay=1e-4,
+        value_weight=1.5,
+        grad_clip=1.0,
+        num_blocks=1,
+        channels=16,
+        se_reduction=4,
+        amp=False,
+        channels_last=False,
+        preload_gpu=False,
+        compile=False,
+        compile_mode="default",
+        resume=None,
+        mlflow_uri=mlflow_uri,
+        experiment_name="test-resume-exp",
+        run_name="run-continuous",
+        show_progress=False,
+    )
+    _start_or_resume_mlflow_run(mlflow, args1, loaders, device)
+    try:
+        res1 = train(ChessResNet(num_blocks=1, channels=16), loaders, args1, device, mlflow_module=mlflow)
+        run_id_1 = res1["mlflow_run_id"]
+    finally:
+        mlflow.end_run()
+
+    assert run_id_1 is not None
+
+    # Run 2: resume for epoch 2 -> must reopen the exact same MLflow run_id
+    args2 = Namespace(**{**vars(args1), "epochs": 2, "resume": str(out_dir / "last_model.pt")})
+    _start_or_resume_mlflow_run(mlflow, args2, loaders, device)
+    try:
+        res2 = train(ChessResNet(num_blocks=1, channels=16), loaders, args2, device, mlflow_module=mlflow)
+        run_id_2 = res2["mlflow_run_id"]
+    finally:
+        mlflow.end_run()
+
+    assert run_id_2 == run_id_1
+    assert len(res2["history"]) == 2
+
+    client = mlflow.tracking.MlflowClient(tracking_uri=mlflow_uri)
+    metric_hist = client.get_metric_history(run_id_1, "val_total_loss")
+    assert [m.step for m in metric_hist] == [1, 2]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU required")
+def test_cuda_preload_and_channels_last_checkpoint_roundtrip(tmp_path: Path):
+    data_dir = tmp_path / "tiny_data"
+    out_dir = tmp_path / "ckpts"
+    _write_tiny_dataset(data_dir, n_train=16, n_val=4)
+
+    device = torch.device("cuda")
+    loaders = create_dataloaders(
+        data_dir, batch_size=8, pin_memory=True, seed=0, preload_device=device
+    )
+    assert loaders["info"]["preloaded_gpu"] is True
+
+    args = Namespace(
+        output_dir=str(out_dir),
+        epochs=1,
+        lr=1e-3,
+        weight_decay=1e-4,
+        value_weight=1.5,
+        grad_clip=1.0,
+        amp=True,
+        channels_last=True,
+        compile=False,
+        resume=None,
+        show_progress=False,
+    )
+    train(ChessResNet(num_blocks=1, channels=16), loaders, args, device=device)
+
+    # Verify saved checkpoint reloads cleanly onto CPU in standard NCHW format
+    loaded, ckpt = load_checkpoint(out_dir / "best_model.pt", device=torch.device("cpu"))
+    assert ckpt["epoch"] == 1
+    for tensor in ckpt["model_state_dict"].values():
+        assert tensor.is_contiguous()
+    priors, val = loaded.predict_board(chess.Board(), device=torch.device("cpu"), use_amp=False)
+    assert len(priors) == 20
+    assert -1.0 <= val <= 1.0

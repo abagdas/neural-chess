@@ -59,9 +59,28 @@ def parse_args() -> argparse.Namespace:
         help="Enable mixed precision training (bf16/fp16) on CUDA",
     )
     parser.add_argument(
+        "--channels-last",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use NHWC (channels_last) memory format for faster CUDA Tensor Core convolutions",
+    )
+    parser.add_argument(
+        "--preload-gpu",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Preload compact dataset directly into GPU VRAM when sufficient memory is free",
+    )
+    parser.add_argument(
         "--compile",
         action="store_true",
-        help="Enable torch.compile on CUDA (recommended on L4/A100 GPUs)",
+        help="Enable torch.compile on CUDA (recommended on L4/A100/H100 GPUs)",
+    )
+    parser.add_argument(
+        "--compile-mode",
+        type=str,
+        default="default",
+        choices=["default", "reduce-overhead", "max-autotune"],
+        help="torch.compile optimization mode",
     )
     parser.add_argument(
         "--resume",
@@ -101,6 +120,64 @@ def set_seed(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
+def _start_or_resume_mlflow_run(
+    mlflow,
+    args: argparse.Namespace,
+    loaders: dict,
+    device: torch.device,
+) -> None:
+    """Start a fresh MLflow run or seamlessly reopen the previous run on --resume."""
+    mlflow.set_tracking_uri(args.mlflow_uri)
+    mlflow.set_experiment(args.experiment_name)
+
+    resumed_run_id: str | None = None
+    if args.resume and os.path.exists(args.resume):
+        ckpt_meta = torch.load(args.resume, map_location="cpu", weights_only=True)
+        saved_id = ckpt_meta.get("mlflow_run_id")
+        if isinstance(saved_id, str) and saved_id:
+            try:
+                mlflow.get_run(saved_id)
+                resumed_run_id = saved_id
+            except Exception:
+                resumed_run_id = None
+
+    if resumed_run_id is not None:
+        mlflow.start_run(run_id=resumed_run_id)
+        print(f"[MLFLOW] Resuming existing MLflow run: {resumed_run_id}")
+        return
+
+    run_name = args.run_name or f"seresnet-{args.num_blocks}x{args.channels}"
+    if "MLFLOW_RUN_ID" in os.environ:
+        mlflow.start_run()
+    else:
+        mlflow.start_run(run_name=run_name)
+
+    mlflow.log_params(
+        {
+            "data_dir": args.data_dir,
+            "train_samples": loaders["info"]["train_samples"],
+            "val_samples": loaders["info"]["val_samples"],
+            "epochs": args.epochs,
+            "batch_size": args.batch_size,
+            "lr": args.lr,
+            "weight_decay": args.weight_decay,
+            "value_weight": args.value_weight,
+            "num_blocks": args.num_blocks,
+            "channels": args.channels,
+            "se_reduction": args.se_reduction,
+            "amp": args.amp,
+            "channels_last": args.channels_last,
+            "preload_gpu": loaders["info"]["preloaded_gpu"],
+            "compile": args.compile,
+            "compile_mode": args.compile_mode if args.compile else "none",
+            "device": str(device),
+            "gpu_name": (
+                torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
+            ),
+        }
+    )
+
+
 def main() -> None:
     args = parse_args()
     set_seed(args.seed)
@@ -110,6 +187,7 @@ def main() -> None:
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
         torch.backends.cudnn.benchmark = True
+        torch.set_float32_matmul_precision("high")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -133,10 +211,12 @@ def main() -> None:
         batch_size=args.batch_size,
         pin_memory=(device.type == "cuda"),
         seed=args.seed,
+        preload_device=(device if (args.preload_gpu and device.type == "cuda") else None),
     )
     print(
         f"[DATA] Train: {loaders['info']['train_samples']:,} | "
-        f"Val: {loaders['info']['val_samples']:,}"
+        f"Val: {loaders['info']['val_samples']:,} | "
+        f"GPU preload: {loaders['info']['preloaded_gpu']}"
     )
 
     model = build_model(
@@ -149,34 +229,7 @@ def main() -> None:
     if not args.no_mlflow:
         import mlflow
 
-        mlflow.set_tracking_uri(args.mlflow_uri)
-        mlflow.set_experiment(args.experiment_name)
-        run_name = args.run_name or f"seresnet-{args.num_blocks}x{args.channels}"
-        if "MLFLOW_RUN_ID" in os.environ:
-            mlflow.start_run()
-        else:
-            mlflow.start_run(run_name=run_name)
-
-        mlflow.log_params(
-            {
-                "data_dir": args.data_dir,
-                "train_samples": loaders["info"]["train_samples"],
-                "val_samples": loaders["info"]["val_samples"],
-                "epochs": args.epochs,
-                "batch_size": args.batch_size,
-                "lr": args.lr,
-                "weight_decay": args.weight_decay,
-                "value_weight": args.value_weight,
-                "num_blocks": args.num_blocks,
-                "channels": args.channels,
-                "se_reduction": args.se_reduction,
-                "amp": args.amp,
-                "device": str(device),
-                "gpu_name": (
-                    torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
-                ),
-            }
-        )
+        _start_or_resume_mlflow_run(mlflow, args, loaders, device)
         mlflow_mod = mlflow
 
     try:
