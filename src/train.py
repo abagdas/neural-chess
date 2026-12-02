@@ -12,7 +12,7 @@ import torch.nn.functional as F
 from tqdm.auto import tqdm
 
 from src.encoding import unpack_batch_to_tensor
-from src.model import save_checkpoint
+from src.model import save_checkpoint, supports_native_bf16
 
 
 def build_warmup_cosine_scheduler(
@@ -296,7 +296,7 @@ def train(
         model = model.to(memory_format=torch.channels_last)
 
     amp_enabled = bool(args.amp and device.type == "cuda")
-    if amp_enabled and torch.cuda.is_bf16_supported():
+    if amp_enabled and supports_native_bf16():
         amp_dtype = torch.bfloat16
     else:
         amp_dtype = torch.float16
@@ -330,6 +330,8 @@ def train(
             model = model.to(memory_format=torch.channels_last)
         if "optimizer_state_dict" in ckpt:
             optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+        if scaler.is_enabled() and "scaler_state_dict" in ckpt:
+            scaler.load_state_dict(ckpt["scaler_state_dict"])
         start_epoch = int(ckpt.get("epoch", 0)) + 1
         ckpt_best = float(
             ckpt.get(
@@ -489,6 +491,8 @@ def train(
             "scheduler_state_dict": scheduler.state_dict(),
             "history": history,
         }
+        if scaler.is_enabled():
+            extra_state["scaler_state_dict"] = scaler.state_dict()
         if active_mlflow_run_id is not None:
             extra_state["mlflow_run_id"] = active_mlflow_run_id
 

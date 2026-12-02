@@ -13,7 +13,7 @@ import torch
 from main import _start_or_resume_mlflow_run
 from src.dataset import create_dataloaders
 from src.encoding import board_to_compact, move_to_index
-from src.model import ChessResNet, load_checkpoint, save_checkpoint
+from src.model import ChessResNet, load_checkpoint, save_checkpoint, supports_native_bf16
 from src.prepare_data import (
     pick_best_pv,
     prepare_dataset_from_parquets,
@@ -285,3 +285,24 @@ def test_cuda_preload_and_channels_last_checkpoint_roundtrip(tmp_path: Path):
     priors, val = loaded.predict_board(chess.Board(), device=torch.device("cpu"), use_amp=False)
     assert len(priors) == 20
     assert -1.0 <= val <= 1.0
+
+
+def test_supports_native_bf16_disables_emulated_bf16_on_turing(monkeypatch):
+    # Simulate a Tesla T4 (sm_75) where PyTorch returns True when including_emulation=True
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda idx=0: (7, 5))
+    monkeypatch.setattr(
+        torch.cuda,
+        "is_bf16_supported",
+        lambda including_emulation=True: including_emulation,
+    )
+    assert supports_native_bf16() is False
+
+    # Simulate an Ampere/Ada GPU (sm_89, e.g., L4) with true hardware BF16
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda idx=0: (8, 9))
+    monkeypatch.setattr(
+        torch.cuda,
+        "is_bf16_supported",
+        lambda including_emulation=True: True,
+    )
+    assert supports_native_bf16() is True

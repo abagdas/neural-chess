@@ -140,7 +140,9 @@ python main.py \
 
 ### Google Colab GPU Training (from VS Code or Browser)
 
-For serious multi-million-position training on Colab GPUs (**T4 / L4 / A100 / H100**), open [`train_colab.ipynb`](train_colab.ipynb) directly in VS Code with the official **Google Colab** extension (or in Colab web):
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/abagdas/neural-chess/blob/main/train_colab.ipynb)
+
+For serious multi-million-position training on Colab GPUs (**T4 / L4 / A100 / H100**), click **Open In Colab** above or open [`train_colab.ipynb`](train_colab.ipynb) directly in VS Code with the official **Google Colab** extension:
 
 1. Click **Select Kernel → Colab** and attach a GPU runtime (**L4** or **A100** recommended).
 2. *(Recommended)* Run `Ctrl+Shift+P → Colab: Mount Google Drive to Server...` for persistent dataset caching, atomic per-epoch checkpoints, and continuous MLflow tracking across disconnects.

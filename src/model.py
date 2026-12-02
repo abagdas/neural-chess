@@ -18,6 +18,23 @@ from src.encoding import (
 )
 
 
+def supports_native_bf16() -> bool:
+    """Return True only when the active CUDA GPU has native hardware bfloat16 Tensor Cores (sm_80+).
+
+    Prevents Turing GPUs such as Tesla T4 (sm_75) from falling back to slow software-emulated bf16
+    when PyTorch's `is_bf16_supported()` defaults to `including_emulation=True`.
+    """
+    if not torch.cuda.is_available():
+        return False
+    major, _ = torch.cuda.get_device_capability(0)
+    if major < 8:
+        return False
+    try:
+        return bool(torch.cuda.is_bf16_supported(including_emulation=False))
+    except TypeError:
+        return bool(torch.cuda.is_bf16_supported())
+
+
 class SEBlock(nn.Module):
     """Squeeze-and-Excitation block capturing global channel relationships across the 8x8 board."""
 
@@ -146,9 +163,7 @@ class ChessResNet(nn.Module):
 
         amp_enabled = use_amp and device.type == "cuda"
         amp_dtype = (
-            torch.bfloat16
-            if (amp_enabled and torch.cuda.is_bf16_supported())
-            else torch.float16
+            torch.bfloat16 if (amp_enabled and supports_native_bf16()) else torch.float16
         )
 
         with torch.amp.autocast(
