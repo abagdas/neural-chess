@@ -233,7 +233,11 @@ def test_mlflow_tracking_and_resume_reopens_same_run(tmp_path: Path):
 
     assert run_id_1 is not None
 
-    # Run 2: resume for epoch 2 -> must reopen the exact same MLflow run_id
+    # Run 2: simulate an interrupted notebook cell leaving an active run dangling in the same kernel
+    mlflow.start_run(run_id=run_id_1)
+    assert mlflow.active_run() is not None
+
+    # Resume for epoch 2 -> must cleanly close the dangling run and reopen the exact same MLflow run_id
     args2 = Namespace(**{**vars(args1), "epochs": 2, "resume": str(out_dir / "last_model.pt")})
     _start_or_resume_mlflow_run(mlflow, args2, loaders, device)
     try:
@@ -306,3 +310,38 @@ def test_supports_native_bf16_disables_emulated_bf16_on_turing(monkeypatch):
         lambda including_emulation=True: True,
     )
     assert supports_native_bf16() is True
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU required")
+def test_cuda_t4_fp16_gradscaler_fused_adamw_and_resume(tmp_path: Path, monkeypatch):
+    """Exercise the exact Tesla T4 (sm_75) FP16 + GradScaler + FusedAdamW + NHWC + resume path."""
+    monkeypatch.setattr("src.train.supports_native_bf16", lambda: False)
+    data_dir = tmp_path / "tiny_data"
+    out_dir = tmp_path / "ckpts_fp16"
+    _write_tiny_dataset(data_dir, n_train=16, n_val=4)
+
+    device = torch.device("cuda")
+    loaders = create_dataloaders(
+        data_dir, batch_size=8, pin_memory=True, seed=0, preload_device=device
+    )
+    args1 = Namespace(
+        output_dir=str(out_dir),
+        epochs=1,
+        lr=1e-3,
+        weight_decay=1e-4,
+        value_weight=1.5,
+        grad_clip=1.0,
+        amp=True,
+        channels_last=True,
+        compile=False,
+        resume=None,
+        show_progress=False,
+    )
+    train(ChessResNet(num_blocks=1, channels=16), loaders, args1, device=device)
+
+    last_ckpt = torch.load(out_dir / "last_model.pt", map_location="cpu", weights_only=True)
+    assert "scaler_state_dict" in last_ckpt
+
+    args2 = Namespace(**{**vars(args1), "epochs": 2, "resume": str(out_dir / "last_model.pt")})
+    res2 = train(ChessResNet(num_blocks=1, channels=16), loaders, args2, device=device)
+    assert len(res2["history"]) == 2

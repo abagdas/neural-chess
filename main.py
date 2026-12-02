@@ -127,6 +127,10 @@ def _start_or_resume_mlflow_run(
     device: torch.device,
 ) -> None:
     """Start a fresh MLflow run or seamlessly reopen the previous run on --resume."""
+    # Close any dangling run left open by an interrupted notebook cell in the same kernel
+    while mlflow.active_run() is not None:
+        mlflow.end_run()
+
     mlflow.set_tracking_uri(args.mlflow_uri)
     mlflow.set_experiment(args.experiment_name)
 
