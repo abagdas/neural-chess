@@ -345,3 +345,65 @@ def test_cuda_t4_fp16_gradscaler_fused_adamw_and_resume(tmp_path: Path, monkeypa
     args2 = Namespace(**{**vars(args1), "epochs": 2, "resume": str(out_dir / "last_model.pt")})
     res2 = train(ChessResNet(num_blocks=1, channels=16), loaders, args2, device=device)
     assert len(res2["history"]) == 2
+
+
+def test_mlflow_resume_gracefully_recovers_on_start_run_error(tmp_path: Path, monkeypatch):
+    """If reopening an existing MLflow run fails (e.g., readonly DB), training must NOT crash."""
+    data_dir = tmp_path / "tiny_data"
+    out_dir = tmp_path / "ckpts_mlflow_fallback"
+    db_path = tmp_path / "mlflow_fallback.db"
+    mlflow_uri = f"sqlite:///{db_path.as_posix()}"
+    _write_tiny_dataset(data_dir, n_train=16, n_val=4)
+
+    loaders = create_dataloaders(data_dir, batch_size=8, pin_memory=False, seed=0)
+    device = torch.device("cpu")
+    args = Namespace(
+        data_dir=str(data_dir),
+        output_dir=str(out_dir),
+        epochs=1,
+        batch_size=8,
+        lr=1e-3,
+        weight_decay=1e-4,
+        value_weight=1.5,
+        grad_clip=1.0,
+        num_blocks=1,
+        channels=16,
+        se_reduction=4,
+        amp=False,
+        channels_last=False,
+        preload_gpu=False,
+        compile=False,
+        compile_mode="default",
+        resume=None,
+        mlflow_uri=mlflow_uri,
+        experiment_name="test-fallback-exp",
+        run_name="run-fallback",
+        show_progress=False,
+    )
+
+    assert _start_or_resume_mlflow_run(mlflow, args, loaders, device) is True
+    try:
+        res1 = train(ChessResNet(num_blocks=1, channels=16), loaders, args, device, mlflow_module=mlflow)
+        old_run_id = res1["mlflow_run_id"]
+    finally:
+        mlflow.end_run()
+
+    # Simulate sqlite3.OperationalError ONLY when trying to reopen old_run_id
+    real_start_run = mlflow.start_run
+
+    def flaky_start_run(*a, **kw):
+        if kw.get("run_id") == old_run_id:
+            raise RuntimeError("attempt to write a readonly database")
+        return real_start_run(*a, **kw)
+
+    monkeypatch.setattr(mlflow, "start_run", flaky_start_run)
+    args_resume = Namespace(**{**vars(args), "epochs": 2, "resume": str(out_dir / "last_model.pt")})
+    assert _start_or_resume_mlflow_run(mlflow, args_resume, loaders, device) is True
+    try:
+        active = mlflow.active_run()
+        assert active is not None
+        assert active.info.run_id != old_run_id
+        fetched = mlflow.get_run(active.info.run_id)
+        assert fetched.data.tags.get("resumed_from_run_id") == old_run_id
+    finally:
+        mlflow.end_run()

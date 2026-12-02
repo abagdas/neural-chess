@@ -125,8 +125,14 @@ def _start_or_resume_mlflow_run(
     args: argparse.Namespace,
     loaders: dict,
     device: torch.device,
-) -> None:
-    """Start a fresh MLflow run or seamlessly reopen the previous run on --resume."""
+) -> bool:
+    """Start a fresh MLflow run or seamlessly reopen the previous run on --resume.
+
+    Returns True if an MLflow run is active, or False if MLflow tracking fell back to disabled.
+    """
+    # Avoid pooled stale SQLite file descriptors across notebook cell re-runs
+    os.environ.setdefault("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+
     # Close any dangling run left open by an interrupted notebook cell in the same kernel
     while mlflow.active_run() is not None:
         mlflow.end_run()
@@ -146,40 +152,61 @@ def _start_or_resume_mlflow_run(
                 resumed_run_id = None
 
     if resumed_run_id is not None:
-        mlflow.start_run(run_id=resumed_run_id)
-        print(f"[MLFLOW] Resuming existing MLflow run: {resumed_run_id}")
-        return
+        try:
+            mlflow.start_run(run_id=resumed_run_id)
+            print(f"[MLFLOW] Resuming existing MLflow run: {resumed_run_id}")
+            return True
+        except Exception as exc:
+            print(
+                f"[MLFLOW WARN] Could not reopen run {resumed_run_id} ({exc}); "
+                "starting a linked continuation run instead."
+            )
+            while mlflow.active_run() is not None:
+                mlflow.end_run()
 
     run_name = args.run_name or f"seresnet-{args.num_blocks}x{args.channels}"
-    if "MLFLOW_RUN_ID" in os.environ:
-        mlflow.start_run()
-    else:
-        mlflow.start_run(run_name=run_name)
+    try:
+        if "MLFLOW_RUN_ID" in os.environ:
+            mlflow.start_run()
+        else:
+            mlflow.start_run(run_name=run_name)
 
-    mlflow.log_params(
-        {
-            "data_dir": args.data_dir,
-            "train_samples": loaders["info"]["train_samples"],
-            "val_samples": loaders["info"]["val_samples"],
-            "epochs": args.epochs,
-            "batch_size": args.batch_size,
-            "lr": args.lr,
-            "weight_decay": args.weight_decay,
-            "value_weight": args.value_weight,
-            "num_blocks": args.num_blocks,
-            "channels": args.channels,
-            "se_reduction": args.se_reduction,
-            "amp": args.amp,
-            "channels_last": args.channels_last,
-            "preload_gpu": loaders["info"]["preloaded_gpu"],
-            "compile": args.compile,
-            "compile_mode": args.compile_mode if args.compile else "none",
-            "device": str(device),
-            "gpu_name": (
-                torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
-            ),
-        }
-    )
+        if resumed_run_id is not None:
+            mlflow.set_tag("resumed_from_run_id", resumed_run_id)
+
+        mlflow.log_params(
+            {
+                "data_dir": args.data_dir,
+                "train_samples": loaders["info"]["train_samples"],
+                "val_samples": loaders["info"]["val_samples"],
+                "epochs": args.epochs,
+                "batch_size": args.batch_size,
+                "lr": args.lr,
+                "weight_decay": args.weight_decay,
+                "value_weight": args.value_weight,
+                "num_blocks": args.num_blocks,
+                "channels": args.channels,
+                "se_reduction": args.se_reduction,
+                "amp": args.amp,
+                "channels_last": args.channels_last,
+                "preload_gpu": loaders["info"]["preloaded_gpu"],
+                "compile": args.compile,
+                "compile_mode": args.compile_mode if args.compile else "none",
+                "device": str(device),
+                "gpu_name": (
+                    torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
+                ),
+            }
+        )
+        return True
+    except Exception as exc:
+        print(
+            f"[MLFLOW WARN] MLflow database unavailable ({exc}); "
+            "continuing training without MLflow tracking."
+        )
+        while mlflow.active_run() is not None:
+            mlflow.end_run()
+        return False
 
 
 def main() -> None:
@@ -231,10 +258,11 @@ def main() -> None:
 
     mlflow_mod = None
     if not args.no_mlflow:
+        os.environ.setdefault("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
         import mlflow
 
-        _start_or_resume_mlflow_run(mlflow, args, loaders, device)
-        mlflow_mod = mlflow
+        if _start_or_resume_mlflow_run(mlflow, args, loaders, device):
+            mlflow_mod = mlflow
 
     try:
         results = train(
